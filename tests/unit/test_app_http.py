@@ -12,6 +12,7 @@ import contextlib
 import hashlib
 import logging
 from collections.abc import AsyncIterator
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -19,7 +20,7 @@ import pytest_asyncio
 
 from log_viewer_mcp.server import app as app_module
 from log_viewer_mcp.server.app import BearerAuthMiddleware, build_asgi_app, create_mcp, main, parse_args
-from log_viewer_mcp.server.config import TokenRecord
+from log_viewer_mcp.server.config import ListenConfig, TokenRecord
 from tests.unit.test_app import AT, Env, accept_all
 
 VALID_TOKEN = "valid-token-Abc_123-xyz"
@@ -172,6 +173,20 @@ async def test_scheme_is_case_insensitive_and_user_follows_token(client, env) ->
     assert response.json()["result"]["structuredContent"]["servers"][0]["svr_id"] == 1001
     (rec,) = env.audit_records()
     assert rec["user"] == "wangwu" and rec["tool"] == "list_servers"
+
+
+@pytest.mark.parametrize("address", ["127.0.0.1", "0.0.0.0"])
+@pytest.mark.asyncio
+async def test_host_header_of_tunnel_accepted(env, address) -> None:
+    # 线上跳板机只监听 127.0.0.1，研发经内网隧道机的 SSH 隧道访问，Host 头是隧道机的地址：不因此拒绝，只靠 token 认证。
+    config = replace(env.config_with_tokens(TOKENS), listen=ListenConfig(address, 8999))
+    app = build_asgi_app(create_mcp(config, env.services, env.audit, regex_checker=accept_all))
+    async with lifespan(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://10.20.0.5:8999") as c:
+            response = await call_tool(c, "list_servers", {})
+            assert response.status_code == 200
+            assert response.json()["result"]["structuredContent"]["servers"][0]["svr_id"] == 1001
+            assert (await call_tool(c, "list_servers", {}, token="not-a-registered-token")).status_code == 401
 
 
 @pytest.mark.asyncio

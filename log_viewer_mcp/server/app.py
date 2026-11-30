@@ -68,6 +68,7 @@ import anyio
 import uvicorn
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.tools import Tool
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
@@ -205,10 +206,13 @@ class LogViewerMCP(FastMCP):
         super().__init__(
             name=SERVER_NAME,
             tools=build_tools(config),
-            host=config.listen.address,  # 默认 127.0.0.1 会只接受本机 Host 头（以锁定版本为准）
+            host=config.listen.address,
             port=config.listen.port,
             stateless_http=True,
             json_response=True,
+            # 不检查 Host 头：每个请求都要带 token，DNS 重绑定无从利用。SDK 在 host 为 127.0.0.1 时会自动开启检查、
+            # 只接受本机名，而线上跳板机只监听 127.0.0.1、研发经 SSH 隧道访问时 Host 头是隧道机的地址，会被拒绝（421）
+            transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
         )
         self.config = config
         self.services = services

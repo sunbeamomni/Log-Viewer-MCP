@@ -252,7 +252,7 @@ uv tool upgrade log-viewer-mcp
 
 ## 运维：部署跳板机服务
 
-跳板机服务用 Docker 部署，部署步骤、token 管理、游戏服上的日志要求和故障排查见 [deploy/README.md](deploy/README.md)。
+跳板机服务用 Docker 部署，部署步骤、token 管理、游戏服上的日志要求和故障排查见 [deploy/README.md](deploy/README.md)。线上跳板机有公网 IP 时，服务只监听 127.0.0.1，研发经内网隧道机的 SSH 隧道访问，见其中的[线上环境部署](deploy/README.md#线上环境部署)。
 
 ## 常见问题
 
@@ -263,7 +263,7 @@ uv tool upgrade log-viewer-mcp
 | 助手看到了别的项目的环境 | 项目根目录没有 `.log-viewer.toml`，或客户端启动本地 MCP 时的工作目录不是项目根目录 |
 | `INVALID_ARGUMENT` 且说明中提到 env | 项目有多套环境，助手没指定或指定了不存在的环境。告诉助手要查哪套 |
 | `AUTH_FAILED` | 这套环境的 token 填错或已被吊销。注意每套环境的 token 不同，找这套环境的运维重新发放，改 `envs.toml` |
-| `SERVICE_UNAVAILABLE` | 连不上这套环境的跳板机，或等待结果超时。检查 `envs.toml` 中的 `service_url`、端口和网络（内网环境要连上内网）；超时的话缩小时间范围或加关键字后重查 |
+| `SERVICE_UNAVAILABLE` | 连不上这套环境的跳板机，或等待结果超时。检查 `envs.toml` 中的 `service_url`、端口和网络（内网环境和经隧道访问的线上环境都要连上内网）；超时的话缩小时间范围或加关键字后重查 |
 | `SERVER_NOT_FOUND` | 这套环境的管理库中没有这个 svr_id。先确认环境选对了，再让助手调用 `list_servers` 确认 |
 | `BUSY` | 同时进行的查询太多，稍后重试 |
 | `SSH_FAILED`、`HOST_KEY_MISMATCH`、`LOG_DIR_UNAVAILABLE`、`DB_UNAVAILABLE` 等 | 跳板机或游戏服一侧的问题，把错误码告诉运维，处理方法见[部署文档的故障排查](deploy/README.md#故障排查) |
