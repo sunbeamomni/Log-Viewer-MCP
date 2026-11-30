@@ -377,6 +377,10 @@ def test_empty_known_hosts(env):
         ([{**TOKENS[0], "token_id": "a/b"}], "token_id"),
         ([TOKENS[0], TOKENS[0]], "重复"),
         ([{**TOKENS[0], "user": "x\ny"}], "user"),
+        ([{**TOKENS[0], "revoked_at": "2026-09-18T10:00:00-02:00"}], "未吊销的记录不能有 revoked_at"),
+        ([{**TOKENS[1], "revoked_at": "2026-09-18T10:00:00"}], "revoked_at"),   # 没有时区
+        ([{**TOKENS[1], "revoked_at": "yesterday"}], "revoked_at"),
+        ([{**TOKENS[1], "revoked_at": 1}], "revoked_at"),
     ],
 )
 def test_invalid_tokens(env, tokens, fragment):

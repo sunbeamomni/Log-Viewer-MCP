@@ -13,15 +13,39 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from collections.abc import Iterable
 
 from log_viewer_mcp.server.config import ConfigError, TokenRecord, parse_tokens, read_regular_file
+from log_viewer_mcp.token_cli.main import REVOKED_RETENTION, CliError, purge_revoked
 
-__all__ = ["TokenSet"]
+__all__ = ["TokenSet", "run_revoked_purge"]
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_PURGE_INTERVAL_S = 3600
+
+
+async def run_revoked_purge(path: str, interval_s: float = DEFAULT_PURGE_INTERVAL_S) -> None:
+    """后台任务：立即清理一次，之后每 interval_s 秒一次，从 tokens.json 中删除吊销满 7 天的记录；被取消时结束。
+
+    写入方式与 Token_CLI 相同（加锁、原子替换），TokenSet 在下一个请求时发现文件变化并重新读取。
+    """
+    while True:
+        try:
+            removed, stamped = await asyncio.to_thread(purge_revoked, path)
+            if removed:
+                logger.info("已从 token 登记文件中删除吊销满 %d 天的记录 %d 条", REVOKED_RETENTION.days, removed)
+            if stamped:
+                logger.info("token 登记文件中有 %d 条已吊销的记录没有吊销时间，已记为现在，%d 天后删除",
+                            stamped, REVOKED_RETENTION.days)
+        except CliError as e:
+            logger.warning("清理已吊销的 token 记录失败：%s", e)
+        except Exception:
+            logger.exception("清理已吊销的 token 记录失败")
+        await asyncio.sleep(interval_s)
 
 # 文件状态：(st_mtime_ns, st_size, st_ino)；文件不存在时为 _MISSING。
 _Signature = tuple[int, int, int] | str

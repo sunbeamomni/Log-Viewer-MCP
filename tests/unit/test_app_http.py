@@ -10,9 +10,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import json
 import logging
 from collections.abc import AsyncIterator
 from dataclasses import replace
+from datetime import datetime, timezone
 
 import httpx
 import pytest
@@ -187,6 +189,25 @@ async def test_host_header_of_tunnel_accepted(env, address) -> None:
             assert response.status_code == 200
             assert response.json()["result"]["structuredContent"]["servers"][0]["svr_id"] == 1001
             assert (await call_tool(c, "list_servers", {}, token="not-a-registered-token")).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_revoked_records_purged_by_background_job(env) -> None:
+    # 服务启动即清理一次：吊销满 7 天的记录从 tokens.json 中删除，未满的与有效的保留，认证不受影响。
+    old = TokenRecord("t9", "zhaoliu", "0" * 64, "2026-01-01T00:00:00+00:00", True, "2026-01-02T00:00:00+00:00")
+    recent = replace(TOKENS[0], revoked_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    config = env.config_with_tokens((old, recent, *TOKENS[1:]))
+    app = build_asgi_app(create_mcp(config, env.services, env.audit, regex_checker=accept_all))
+    async with lifespan(app):
+        for _ in range(100):
+            if "t9" not in open(config.tokens_file, encoding="utf-8").read():
+                break
+            await asyncio.sleep(0.02)
+        ids = [item["token_id"] for item in json.load(open(config.tokens_file, encoding="utf-8"))]
+        assert ids == ["t0", "t1", "t2"]
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as c:
+            assert (await call_tool(c, "list_servers", {})).status_code == 200
+            assert (await call_tool(c, "list_servers", {}, token=REVOKED_TOKEN)).status_code == 401
 
 
 @pytest.mark.asyncio

@@ -10,7 +10,7 @@ import json
 import os
 import re
 import stat
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -178,9 +178,12 @@ def test_revoke_sets_revoked(capsys, tokens_file):
     assert code == 0
     assert f"已吊销 token_id {target}" in out
     assert "立即生效" in out and "重启" not in out
+    assert "7 天后" in out
     after = records(tokens_file)
-    assert after[0] == {**before[0], "revoked": True}
+    assert after[0] == {**before[0], "revoked": True, "revoked_at": after[0]["revoked_at"]}
+    assert datetime.fromisoformat(after[0]["revoked_at"]).tzinfo is not None
     assert after[1] == before[1]
+    assert "revoked_at" not in after[1]
 
 
 def test_revoke_unknown_token_id_exits_1(capsys, tokens_file):
@@ -314,6 +317,85 @@ def test_rewrite_tightens_mode_to_0600(capsys, tokens_file):
     assert stat.S_IMODE(os.stat(tokens_file).st_mode) == 0o600
     st = os.stat(tokens_file)
     assert (st.st_uid, st.st_gid) == (os.geteuid(), os.getegid())
+
+
+# ---------------------------------------------------------------------------
+# 自动删除吊销满 7 天的记录（purge_revoked，由 Log_MCP_Server 的后台任务调用）
+# ---------------------------------------------------------------------------
+
+NOW = datetime.fromisoformat("2026-11-20T12:00:00+00:00")
+SHA = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+
+
+def _item(token_id, *, revoked, revoked_at=None):
+    item = {"token_id": token_id, "user": token_id, "sha256": SHA, "created_at": "2026-11-01T00:00:00+00:00",
+            "revoked": revoked}
+    if revoked_at is not None:
+        item["revoked_at"] = revoked_at
+    return item
+
+
+def test_purge_removes_records_revoked_7_days_ago(tokens_file):
+    tokens_file.write_text(json.dumps([
+        _item("active", revoked=False),
+        _item("old", revoked=True, revoked_at="2026-11-13T12:00:00+00:00"),       # 正好 7 天：删除
+        _item("old_tz", revoked=True, revoked_at="2026-11-13T09:59:59-02:00"),    # 7 天零 1 秒（另一时区）：删除
+        _item("recent", revoked=True, revoked_at="2026-11-13T12:00:01+00:00"),    # 差 1 秒满 7 天：保留
+    ]), encoding="utf-8")
+
+    assert tcli.purge_revoked(str(tokens_file), NOW) == (2, 0)
+
+    after = records(tokens_file)
+    assert [r["token_id"] for r in after] == ["active", "recent"]
+    assert after[1]["revoked_at"] == "2026-11-13T12:00:01+00:00"
+
+
+def test_purge_stamps_legacy_revoked_records_then_removes_them_7_days_later(tokens_file):
+    # 旧版本吊销的记录没有 revoked_at：第一次清理时记为现在，7 天后删除。
+    tokens_file.write_text(json.dumps([_item("legacy", revoked=True), _item("active", revoked=False)]),
+                           encoding="utf-8")
+
+    assert tcli.purge_revoked(str(tokens_file), NOW) == (0, 1)
+    assert records(tokens_file)[0]["revoked_at"] == "2026-11-20T12:00:00+00:00"
+    assert "revoked_at" not in records(tokens_file)[1]
+
+    assert tcli.purge_revoked(str(tokens_file), NOW + tcli.REVOKED_RETENTION - timedelta(seconds=1)) == (0, 0)
+    assert tcli.purge_revoked(str(tokens_file), NOW + tcli.REVOKED_RETENTION) == (1, 0)
+    assert [r["token_id"] for r in records(tokens_file)] == ["active"]
+
+
+def test_purge_without_changes_does_not_rewrite(capsys, tokens_file):
+    create(capsys, tokens_file, "zhangsan")
+    before = os.stat(tokens_file)
+
+    assert tcli.purge_revoked(str(tokens_file), NOW) == (0, 0)
+
+    after = os.stat(tokens_file)
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+
+
+def test_purge_missing_file_does_nothing(tokens_file):
+    assert tcli.purge_revoked(str(tokens_file), NOW) == (0, 0)
+    assert not tokens_file.exists()
+
+
+def test_purge_invalid_file_raises_and_keeps_file(tokens_file):
+    tokens_file.write_bytes(b"[{")
+    with pytest.raises(tcli.CliError):
+        tcli.purge_revoked(str(tokens_file), NOW)
+    assert tokens_file.read_bytes() == b"[{"
+
+
+def test_revoked_record_from_cli_is_purged_after_7_days(capsys, tokens_file):
+    create(capsys, tokens_file, "zhangsan")
+    create(capsys, tokens_file, "lisi")
+    target = records(tokens_file)[0]["token_id"]
+    run(capsys, "-f", str(tokens_file), "revoke", target)
+    revoked_at = datetime.fromisoformat(records(tokens_file)[0]["revoked_at"])
+
+    assert tcli.purge_revoked(str(tokens_file), revoked_at + timedelta(days=6)) == (0, 0)
+    assert tcli.purge_revoked(str(tokens_file), revoked_at + timedelta(days=7)) == (1, 0)
+    assert [r["user"] for r in records(tokens_file)] == ["lisi"]
 
 
 # ---------------------------------------------------------------------------

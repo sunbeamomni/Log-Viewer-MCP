@@ -91,7 +91,7 @@ from log_viewer_mcp.server.context import RequestContext, current_request, curre
 from log_viewer_mcp.server.db import check_admin_db
 from log_viewer_mcp.server.remote import check_ssh_credentials
 from log_viewer_mcp.server.results import ResultStore, mount_result_routes
-from log_viewer_mcp.server.tokens import TokenSet
+from log_viewer_mcp.server.tokens import TokenSet, run_revoked_purge
 from log_viewer_mcp.server.tools import SearchLogsRun, ToolResult, ToolServices, list_servers
 from log_viewer_mcp.server.validate import (
     AsyncRegexChecker,
@@ -601,12 +601,16 @@ def _add_background_jobs(app: Starlette, jobs: Iterable[BackgroundJob]) -> None:
 def build_asgi_app(mcp: LogViewerMCP) -> BearerAuthMiddleware:
     """组装对外的 ASGI 应用：/mcp（Streamable HTTP）与 /results/，外层为认证中间件。
 
-    lifespan 中运行会话管理器，以及 Result_Store（5.3）与审计（6.4）的后台清理。每个 LogViewerMCP 只能调用一次
+    lifespan 中运行会话管理器，以及 Result_Store（5.3）、审计（6.4）与 tokens.json 中已吊销记录的后台清理。每个 LogViewerMCP 只能调用一次
     （custom_route 会重复挂载，会话管理器也只能运行一次）。
     """
     mount_result_routes(mcp, mcp.services.store)  # 须在 streamable_http_app() 之前
     starlette_app = mcp.streamable_http_app()
-    _add_background_jobs(starlette_app, (mcp.services.store.run_cleanup, mcp.audit.run_cleanup))
+    tokens_file = mcp.config.tokens_file
+    _add_background_jobs(
+        starlette_app,
+        (mcp.services.store.run_cleanup, mcp.audit.run_cleanup, lambda: run_revoked_purge(tokens_file)),
+    )
     # 构造时重新读取一次 tokens.json（不存在时写 warning），之后每个请求认证前检查是否变化（6.6）。
     token_set = TokenSet(mcp.config.tokens_file, mcp.config.tokens)
     return BearerAuthMiddleware(starlette_app, token_set, is_shutting_down=lambda: mcp.shutting_down)

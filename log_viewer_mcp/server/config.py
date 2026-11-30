@@ -20,7 +20,7 @@ import sys
 import tomllib
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from log_viewer_mcp.common.formats import LOG_TYPE_PATTERN
@@ -39,6 +39,7 @@ __all__ = [
     "load_config",
     "load_config_or_exit",
     "parse_server_timezone",
+    "parse_revoked_at",
     "parse_tokens",
     "read_regular_file",
     "read_tokens_file",
@@ -173,6 +174,8 @@ class TokenRecord:
     sha256: str
     created_at: str
     revoked: bool
+    # 吊销时间（带时区的 ISO 8601）；未吊销时为 None。旧版本吊销的记录也没有，自动清理时补上
+    revoked_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -288,10 +291,11 @@ def _read_file(path: str, what: str, *, missing_ok: bool) -> bytes | None:
 # ---------------------------------------------------------------------------
 
 _TOKEN_KEYS = frozenset({"token_id", "user", "sha256", "created_at", "revoked"})
+_TOKEN_OPTIONAL_KEYS = frozenset({"revoked_at"})
 
 
 def parse_tokens(data: bytes, source: str = "tokens.json") -> tuple[TokenRecord, ...]:
-    """解析 tokens.json：数组，每项含 token_id、user、sha256、created_at、revoked。"""
+    """解析 tokens.json：数组，每项含 token_id、user、sha256、created_at、revoked，已吊销的还可以有 revoked_at。"""
     try:
         items = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as e:
@@ -305,9 +309,9 @@ def parse_tokens(data: bytes, source: str = "tokens.json") -> tuple[TokenRecord,
         if type(item) is not dict:
             raise ConfigError(f"{where} 必须是对象")
         keys = set(item)
-        if keys != _TOKEN_KEYS:
-            missing = sorted(_TOKEN_KEYS - keys)
-            extra = sorted(keys - _TOKEN_KEYS)
+        missing = sorted(_TOKEN_KEYS - keys)
+        extra = sorted(keys - _TOKEN_KEYS - _TOKEN_OPTIONAL_KEYS)
+        if missing or extra:
             parts = []
             if missing:
                 parts.append("缺少 " + "、".join(missing))
@@ -329,8 +333,25 @@ def parse_tokens(data: bytes, source: str = "tokens.json") -> tuple[TokenRecord,
             raise ConfigError(f"{where}：created_at 必须是非空字符串")
         if type(revoked) is not bool:
             raise ConfigError(f"{where}：revoked 必须是布尔值")
-        records.append(TokenRecord(token_id, user, digest, created_at, revoked))
+        revoked_at = item.get("revoked_at")
+        if revoked_at is not None:
+            if not revoked:
+                raise ConfigError(f"{where}：未吊销的记录不能有 revoked_at")
+            if parse_revoked_at(revoked_at) is None:
+                raise ConfigError(f"{where}：revoked_at 必须是带时区的 ISO 8601 时间")
+        records.append(TokenRecord(token_id, user, digest, created_at, revoked, revoked_at))
     return tuple(records)
+
+
+def parse_revoked_at(value: Any) -> datetime | None:
+    """revoked_at 的时间；不是带时区的 ISO 8601 时间时返回 None。"""
+    if not _is_plain_text(value):
+        return None
+    try:
+        t = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return t if t.tzinfo is not None else None
 
 
 def _is_plain_text(value: Any) -> bool:

@@ -7,11 +7,16 @@ tokens.json 只保存 token 的 SHA-256 摘要。写入时在同一目录建临�
 读写都经 server/config.py 的 parse_tokens 校验，写出的内容在落盘前再解析一次，保证
 Log_MCP_Server 能接受。Log_MCP_Server 在 tokens.json 变化后的下一个请求时重新读取，改动立即生效
 （需求 6.6）。
+
+吊销时记下 revoked_at。``purge_revoked`` 删除吊销满 REVOKED_RETENTION（7 天）的记录，由 Log_MCP_Server 的
+后台任务定时调用；旧版本吊销、没有 revoked_at 的记录先补上当前时间，7 天后删除。Token_CLI 与清理都是
+"读取 → 修改 → 写回"，用 ``tokens_lock``（对 tokens.json 所在目录加 flock）互斥，以免互相覆盖对方的改动。
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -20,20 +25,28 @@ import stat
 import sys
 import tempfile
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import asdict, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TextIO
 
 from log_viewer_mcp.server.config import (
     ConfigError,
     TokenRecord,
+    parse_revoked_at,
     parse_tokens,
     read_regular_file,
 )
 
+try:
+    import fcntl
+except ImportError:  # Windows：没有 flock，不加锁（服务与 Token_CLI 只在 Linux 上运行）
+    fcntl = None  # type: ignore[assignment]
+
 DEFAULT_TOKENS_FILE = "/etc/log-viewer-mcp/tokens.json"
 EFFECT_HINT = "改动立即生效：Log_MCP_Server 在收到下一个请求时重新读取登记文件。"
+# 已吊销的记录保留多久后从 tokens.json 中删除
+REVOKED_RETENTION = timedelta(days=7)
 
 
 class CliError(Exception):
@@ -55,10 +68,18 @@ def load_tokens(path: str, *, missing_ok: bool) -> list[TokenRecord]:
         raise CliError(str(e)) from None
 
 
+def _record_dict(record: TokenRecord) -> dict:
+    """写入 tokens.json 的一项；revoked_at 只出现在有吊销时间的记录中。"""
+    d = asdict(record)
+    if d["revoked_at"] is None:
+        del d["revoked_at"]
+    return d
+
+
 def serialize_tokens(records: Sequence[TokenRecord]) -> bytes:
     """序列化为 tokens.json 的内容，并用 parse_tokens 自检。"""
     data = (
-        json.dumps([asdict(r) for r in records], ensure_ascii=False, indent=2) + "\n"
+        json.dumps([_record_dict(r) for r in records], ensure_ascii=False, indent=2) + "\n"
     ).encode("utf-8")
     try:
         parse_tokens(data)
@@ -125,6 +146,59 @@ def _fsync_dir(directory: str) -> None:
         os.close(fd)
 
 
+@contextlib.contextmanager
+def tokens_lock(path: str) -> Iterator[None]:
+    """对 tokens.json 所在目录加排他 flock，期间做"读取 → 修改 → 写回"；关闭描述符即释放。
+
+    锁加在目录上而不是文件上：写入用 os.replace 换掉文件，锁住旧文件拦不住下一个写入者。
+    """
+    if fcntl is None:
+        yield
+        return
+    directory = os.path.dirname(os.path.abspath(path))
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError as e:
+        raise CliError(f"无法打开 token 登记文件所在目录 {directory}：{e.strerror}") from None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _now() -> datetime:
+    return datetime.now().astimezone()
+
+
+def _time_text(t: datetime) -> str:
+    return t.isoformat(timespec="seconds")
+
+
+def purge_revoked(path: str, now: datetime | None = None) -> tuple[int, int]:
+    """删除吊销满 REVOKED_RETENTION 的记录；没有 revoked_at 的已吊销记录补上 now，从 now 起算。
+
+    返回 (删除的条数, 补上吊销时间的条数)。没有改动时不写文件；tokens.json 不存在时什么也不做。
+    文件无法解析或写入失败时抛出 CliError。
+    """
+    now = now or _now()
+    with tokens_lock(path):
+        records = load_tokens(path, missing_ok=True)
+        kept: list[TokenRecord] = []
+        removed = stamped = 0
+        for r in records:
+            if r.revoked and r.revoked_at is None:
+                kept.append(replace(r, revoked_at=_time_text(now)))
+                stamped += 1
+            elif r.revoked and now - parse_revoked_at(r.revoked_at) >= REVOKED_RETENTION:
+                removed += 1
+            else:
+                kept.append(r)
+        if removed or stamped:
+            save_tokens(path, kept)
+    return removed, stamped
+
+
 def hash_token(token: str) -> str:
     """token 的 SHA-256 摘要（64 位小写十六进制），与服务端认证的算法一致。"""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
@@ -136,24 +210,25 @@ def hash_token(token: str) -> str:
 
 
 def cmd_create(path: str, user: str, out: TextIO) -> int:
-    records = load_tokens(path, missing_ok=True)
-    used = {r.token_id for r in records}
-    token_id = secrets.token_hex(4)
-    while token_id in used:
+    with tokens_lock(path):
+        records = load_tokens(path, missing_ok=True)
+        used = {r.token_id for r in records}
         token_id = secrets.token_hex(4)
-    token = secrets.token_urlsafe(32)
-    record = TokenRecord(
-        token_id=token_id,
-        user=user,
-        sha256=hash_token(token),
-        created_at=datetime.now().astimezone().isoformat(timespec="seconds"),
-        revoked=False,
-    )
-    try:
-        serialize_tokens([record])  # 与服务端同一套规则校验使用者名称
-    except CliError:
-        raise CliError("使用者名称必须是不含控制字符的非空字符串") from None
-    save_tokens(path, [*records, record])
+        while token_id in used:
+            token_id = secrets.token_hex(4)
+        token = secrets.token_urlsafe(32)
+        record = TokenRecord(
+            token_id=token_id,
+            user=user,
+            sha256=hash_token(token),
+            created_at=_time_text(_now()),
+            revoked=False,
+        )
+        try:
+            serialize_tokens([record])  # 与服务端同一套规则校验使用者名称
+        except CliError:
+            raise CliError("使用者名称必须是不含控制字符的非空字符串") from None
+        save_tokens(path, [*records, record])
     out.write(
         f"已为 {user} 创建 token（token_id {token_id}）。\n"
         f"token：{token}\n"
@@ -180,17 +255,21 @@ def cmd_list(path: str, out: TextIO) -> int:
 
 
 def cmd_revoke(path: str, token_id: str, out: TextIO) -> int:
-    records = load_tokens(path, missing_ok=False)
-    i = next((n for n, rec in enumerate(records) if rec.token_id == token_id), None)
-    if i is None:
-        raise CliError(f"找不到 token_id {token_id}")
-    r = records[i]
-    if r.revoked:
-        out.write(f"token_id {token_id}（{r.user}）已是吊销状态，未做改动。\n")
-        return 0
-    records[i] = replace(r, revoked=True)
-    save_tokens(path, records)
-    out.write(f"已吊销 token_id {token_id}（{r.user}）。\n{EFFECT_HINT}\n")
+    with tokens_lock(path):
+        records = load_tokens(path, missing_ok=False)
+        i = next((n for n, rec in enumerate(records) if rec.token_id == token_id), None)
+        if i is None:
+            raise CliError(f"找不到 token_id {token_id}")
+        r = records[i]
+        if r.revoked:
+            out.write(f"token_id {token_id}（{r.user}）已是吊销状态，未做改动。\n")
+            return 0
+        records[i] = replace(r, revoked=True, revoked_at=_time_text(_now()))
+        save_tokens(path, records)
+    out.write(
+        f"已吊销 token_id {token_id}（{r.user}）。\n{EFFECT_HINT}\n"
+        f"这条记录 {REVOKED_RETENTION.days} 天后由 Log_MCP_Server 自动从登记文件中删除。\n"
+    )
     return 0
 
 
